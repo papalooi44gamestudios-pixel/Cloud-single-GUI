@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 import os
-import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import threading
+import webbrowser
 from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
+
+from config import load_config, save_config
+from providers import CloudProvider, GoogleDriveApiProvider, ProtonDriveProvider
 
 try:
     from PIL import Image
@@ -16,6 +20,8 @@ except ImportError:
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("dark-blue")
+
+GOOGLE_CREDENTIALS_URL = "https://console.cloud.google.com/apis/credentials"
 
 TEXT_EXTENSIONS = {
     ".txt", ".md", ".rst", ".log", ".csv", ".tsv",
@@ -36,47 +42,336 @@ ACCENT_HOVER = "#7c5cff"
 SELECTION_BG = "#252934"
 TEXT_MUTED = "#8b949e"
 
-MONTHS_DE = {
-    "jan": "Jan.", "feb": "Feb.", "mar": "März", "apr": "Apr.",
-    "may": "Mai", "jun": "Juni", "jul": "Juli", "aug": "Aug.",
-    "sep": "Sept.", "oct": "Okt.", "nov": "Nov.", "dec": "Dez.",
-}
 
-NAV_ITEMS = [
-    ("Meine Dateien", "/my-files"),
-    ("Computer", "/computers"),
-    ("Fotos", "/photos"),
-    ("Geteilt", "/shared-with-me"),
-    ("Papierkorb", "/trash"),
-]
+class SettingsWindow(ctk.CTkToplevel):
+    def __init__(self, parent: "CloudClientApp"):
+        super().__init__(parent)
+        self.app = parent
+        self.title("Einstellungen · Cloud-Verbindungen")
+        self.geometry("660x530")
+        self.minsize(560, 460)
+        self.configure(fg_color=BG_APP)
+        self.transient(parent)
+        self.grab_set()
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-CLI_ROW_RE = re.compile(
-    r"(?P<user>\S+@\S+)\s+"
-    r"(?P<mon>[A-Za-z]{3})\s+(?P<day>\d{1,2})\s+(?P<year>\d{4})\s+"
-    r"(?P<time>\d{1,2}:\d{2})\s+"
-    r"(?P<size>-(?:\s+[A-Za-z]+)?|\d+(?:\.\d+)?\s+[A-Za-z]+)\s+"
-    r"(?P<name>.+?)\s*$"
-)
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            self,
+            text="Verbindungen & Einrichtung",
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).grid(row=0, column=0, padx=18, pady=(16, 8), sticky="w")
+
+        card = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=10)
+        card.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="nsew")
+        card.grid_columnconfigure(1, weight=1)
+
+        # Zeile 0: Proton Drive
+        ctk.CTkLabel(card, text="Proton Drive:", font=ctk.CTkFont(weight="bold")).grid(
+            row=0, column=0, padx=(14, 8), pady=(16, 8), sticky="w"
+        )
+        self.proton_status_var = ctk.StringVar(value="Ungeprüft")
+        ctk.CTkLabel(card, textvariable=self.proton_status_var, text_color=TEXT_MUTED, anchor="w").grid(
+            row=0, column=1, padx=8, pady=(16, 8), sticky="ew"
+        )
+        self.setup_proton_btn = ctk.CTkButton(
+            card,
+            text="Proton einrichten",
+            width=180,
+            height=30,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=self.launch_proton_setup,
+        )
+        self.setup_proton_btn.grid(row=0, column=2, padx=(8, 14), pady=(16, 8))
+
+        # Zeile 1: Google Drive credentials.json + Seite öffnen
+        ctk.CTkLabel(card, text="Google credentials.json:", font=ctk.CTkFont(weight="bold")).grid(
+            row=1, column=0, padx=(14, 8), pady=8, sticky="w"
+        )
+        self.creds_entry = ctk.CTkEntry(
+            card, height=30, fg_color=BG_ELEVATED, border_color=BORDER_LINE
+        )
+        self.creds_entry.grid(row=1, column=1, padx=8, pady=8, sticky="ew")
+        self.creds_entry.insert(0, self.app.cfg["gdrive_credentials_path"])
+
+        creds_actions = ctk.CTkFrame(card, fg_color="transparent")
+        creds_actions.grid(row=1, column=2, padx=(8, 14), pady=8)
+
+        ctk.CTkButton(
+            creds_actions,
+            text="Datei wählen",
+            width=95,
+            height=30,
+            fg_color=BG_ELEVATED,
+            hover_color="#2a2f38",
+            command=self.choose_credentials_file,
+        ).pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            creds_actions,
+            text="Seite öffnen",
+            width=95,
+            height=30,
+            fg_color=BG_ELEVATED,
+            hover_color="#2a2f38",
+            command=self.open_credentials_page,
+        ).pack(side="left")
+
+        # Zeile 2: Google Drive API Status + Verbinden-Button
+        ctk.CTkLabel(card, text="Google Drive API:", font=ctk.CTkFont(weight="bold")).grid(
+            row=2, column=0, padx=(14, 8), pady=8, sticky="w"
+        )
+        self.gdrive_status_var = ctk.StringVar(value="Ungeprüft")
+        ctk.CTkLabel(card, textvariable=self.gdrive_status_var, text_color=TEXT_MUTED, anchor="w").grid(
+            row=2, column=1, padx=8, pady=8, sticky="ew"
+        )
+        self.connect_gdrive_btn = ctk.CTkButton(
+            card,
+            text="Google API verbinden",
+            width=180,
+            height=30,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=self.connect_google_api,
+        )
+        self.connect_gdrive_btn.grid(row=2, column=2, padx=(8, 14), pady=8)
+
+        # Zeile 3: Verbindungen prüfen
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.grid(row=3, column=0, columnspan=3, padx=14, pady=(10, 6), sticky="ew")
+
+        self.check_btn = ctk.CTkButton(
+            btn_row,
+            text="Verbindungen prüfen",
+            height=32,
+            fg_color=BG_ELEVATED,
+            hover_color="#2a2f38",
+            command=self.check_connections,
+        )
+        self.check_btn.pack(side="left")
+
+        # Zeile 4: Erklärung
+        self.guide_box = ctk.CTkTextbox(
+            card,
+            height=155,
+            fg_color=BG_ELEVATED,
+            font=ctk.CTkFont(size=11),
+            wrap="word",
+        )
+        self.guide_box.grid(row=4, column=0, columnspan=3, padx=14, pady=(8, 14), sticky="nsew")
+        self.guide_box.insert(
+            "1.0",
+            "Einrichtung:\n"
+            "1. Mit „Seite öffnen“ die Google Cloud Credentials-Seite öffnen, Google Drive API aktivieren und einen "
+            "OAuth-Client (Desktop-App) als credentials.json herunterladen.\n"
+            "2. Mit „Datei wählen“ die credentials.json auswählen und danach „Google API verbinden“ klicken.\n"
+            "3. Proton Drive: „Proton einrichten“ öffnet ein Terminal und führt 'proton-drive login' aus.",
+        )
+        self.guide_box.configure(state="disabled")
+
+        # Unten: Speichern & Schließen
+        bottom = ctk.CTkFrame(self, fg_color="transparent")
+        bottom.grid(row=2, column=0, padx=18, pady=(0, 16), sticky="ew")
+
+        ctk.CTkButton(
+            bottom,
+            text="Schließen",
+            width=100,
+            height=32,
+            fg_color=BG_ELEVATED,
+            hover_color="#2a2f38",
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+
+        ctk.CTkButton(
+            bottom,
+            text="Speichern",
+            width=110,
+            height=32,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            command=self.save_settings,
+        ).pack(side="right")
+
+        self.check_connections()
+
+    def open_credentials_page(self):
+        opened = False
+        try:
+            opened = bool(webbrowser.open(GOOGLE_CREDENTIALS_URL, new=2))
+        except Exception:
+            opened = False
+
+        if not opened and shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(
+                    ["xdg-open", GOOGLE_CREDENTIALS_URL],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                opened = True
+            except Exception as exc:
+                self.app.log(f"Konnte Browser nicht öffnen: {exc}")
+
+        if opened:
+            self.app.log(f"Credentials-Seite geöffnet: {GOOGLE_CREDENTIALS_URL}")
+        else:
+            messagebox.showinfo(
+                "Google Cloud Credentials",
+                f"Bitte öffne im Browser:\n{GOOGLE_CREDENTIALS_URL}",
+            )
+
+    def choose_credentials_file(self):
+        chosen = filedialog.askopenfilename(
+            title="Google credentials.json auswählen",
+            filetypes=[("JSON-Dateien", "*.json"), ("Alle Dateien", "*.*")],
+        )
+        if chosen:
+            self.creds_entry.delete(0, "end")
+            self.creds_entry.insert(0, chosen)
+            self._apply_gdrive_paths()
+
+    def _apply_gdrive_paths(self) -> str:
+        creds_path = os.path.expanduser(self.creds_entry.get().strip())
+        token_path = self.app.cfg["gdrive_token_path"]
+        gdrive_prov = self.app.providers.get("Google Drive")
+        if isinstance(gdrive_prov, GoogleDriveApiProvider):
+            gdrive_prov.configure_paths(creds_path, token_path)
+        return creds_path
+
+    def save_settings(self):
+        creds_path = self._apply_gdrive_paths()
+        self.app.cfg["gdrive_credentials_path"] = creds_path
+        save_config(self.app.cfg)
+        self.app.log(f"Einstellungen gespeichert (credentials.json: {creds_path}).")
+        if self.app.active_provider_name == "Google Drive":
+            self.app.refresh_remote()
+        self.destroy()
+
+    def check_connections(self):
+        self._apply_gdrive_paths()
+        self.proton_status_var.set("Prüfe…")
+        self.gdrive_status_var.set("Prüfe…")
+        self.check_btn.configure(state="disabled")
+
+        def _worker():
+            p_prov = self.app.providers["Proton Drive"]
+            p_ok, p_cmd, p_msg = p_prov.check_connection()
+            self.app.log(f"$ {p_cmd} -> {p_msg}")
+
+            g_prov = self.app.providers["Google Drive"]
+            g_ok, g_cmd, g_msg = g_prov.check_connection()
+            self.app.log(f"$ {g_cmd} -> {g_msg}")
+
+            def _update():
+                if not self.winfo_exists():
+                    return
+                self.proton_status_var.set(f"OK · {p_msg}" if p_ok else f"Fehler · {p_msg}")
+                self.gdrive_status_var.set(f"OK · {g_msg}" if g_ok else f"Nicht verbunden · {g_msg}")
+                self.check_btn.configure(state="normal")
+
+            self.after(0, _update)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def connect_google_api(self):
+        self._apply_gdrive_paths()
+        gdrive_prov = self.app.providers.get("Google Drive")
+        if not isinstance(gdrive_prov, GoogleDriveApiProvider):
+            return
+
+        self.gdrive_status_var.set("Öffne Browser-Login…")
+        self.connect_gdrive_btn.configure(state="disabled")
+        self.app.cfg["gdrive_credentials_path"] = gdrive_prov.credentials_path
+        save_config(self.app.cfg)
+
+        def _worker():
+            ok, msg = gdrive_prov.authenticate_interactive()
+            self.app.log(f"Google Drive API Login: {msg}")
+
+            def _update():
+                if not self.winfo_exists():
+                    return
+                self.connect_gdrive_btn.configure(state="normal")
+                if ok:
+                    self.gdrive_status_var.set(f"OK · {msg}")
+                    messagebox.showinfo("Google Drive API", msg)
+                    if self.app.active_provider_name == "Google Drive":
+                        self.app.refresh_remote()
+                else:
+                    self.gdrive_status_var.set("Fehler beim Login")
+                    messagebox.showerror("Google Drive API", msg)
+
+            self.after(0, _update)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def launch_proton_setup(self):
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        setup_script = os.path.join(script_dir, "setup_cloud.sh")
+        if os.path.isfile(setup_script):
+            os.chmod(setup_script, 0o755)
+            inner_cmd = f"{shlex.quote(setup_script)} proton"
+        else:
+            inner_cmd = (
+                "clear; echo '=== Proton Drive Login ==='; "
+                "proton-drive login; proton-drive filesystem list /my-files; "
+                "read -rp 'Fertig. Enter drücken...'"
+            )
+
+        candidates = [
+            ("gnome-terminal", ["--", "bash", "-lc", inner_cmd]),
+            ("xfce4-terminal", ["--command", f"bash -lc {shlex.quote(inner_cmd)}"]),
+            ("konsole", ["-e", "bash", "-lc", inner_cmd]),
+            ("tilix", ["-e", f"bash -lc {shlex.quote(inner_cmd)}"]),
+            ("alacritty", ["-e", "bash", "-lc", inner_cmd]),
+            ("kitty", ["bash", "-lc", inner_cmd]),
+            ("xterm", ["-e", "bash", "-lc", inner_cmd]),
+            ("x-terminal-emulator", ["-e", "bash", "-lc", inner_cmd]),
+        ]
+
+        clean_env = os.environ.copy()
+        for var in ("LD_LIBRARY_PATH", "PYTHONHOME", "PYTHONPATH"):
+            clean_env.pop(var, None)
+
+        for term_name, args in candidates:
+            term_path = shutil.which(term_name)
+            if not term_path:
+                continue
+            try:
+                subprocess.Popen([term_path, *args], env=clean_env, start_new_session=True)
+                self.app.log(f"Terminal ({term_name}) für Proton Drive gestartet.")
+                return
+            except Exception as exc:
+                self.app.log(f"{term_name} fehlgeschlagen: {exc}")
+
+        messagebox.showinfo("Proton Drive Login", f"Bitte im Terminal ausführen:\n\n{inner_cmd}")
 
 
-def format_changed_date(mon: str, day: str, year: str, time_str: str) -> str:
-    mon_de = MONTHS_DE.get(mon.lower(), mon)
-    return f"{int(day)}. {mon_de} {year}, {time_str}"
-
-
-class ProtonDriveClient(ctk.CTk):
+class CloudClientApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.title("Proton Drive")
+        self.cfg = load_config()
+        self.title("Cloud Client")
         self.geometry("1220x700")
         self.minsize(980, 560)
         self.configure(fg_color=BG_APP)
 
-        self.current_path = "/my-files"
-        self.active_nav_key = "/my-files"
-        self.download_dir = os.path.expanduser("~/Downloads")
+        self.providers: dict[str, CloudProvider] = {
+            "Proton Drive": ProtonDriveProvider(),
+            "Google Drive": GoogleDriveApiProvider(
+                self.cfg["gdrive_credentials_path"],
+                self.cfg["gdrive_token_path"],
+            ),
+        }
+        self.active_provider_name = "Proton Drive"
+        self.current_path = self.provider.root_path
+
+        self.download_dir = self.cfg["download_dir"]
         self.busy = False
         self.log_visible = False
 
@@ -84,25 +379,26 @@ class ProtonDriveClient(ctk.CTk):
         self.folder_conflict_var = ctk.StringVar(value="merge")
         self.skip_thumbs_var = ctk.BooleanVar(value=False)
 
-        self.preview_temp_dir = tempfile.mkdtemp(prefix="proton_preview_")
+        self.preview_temp_dir = tempfile.mkdtemp(prefix="cloud_preview_")
         self.current_preview_file: str | None = None
         self.source_pil_image = None
         self.current_ctk_image = None
         self.preview_mode: str = "info"
 
-        self.nav_buttons: dict[str, ctk.CTkButton] = {}
-
         self._init_tree_style()
         self._build_ui()
-        self._highlight_nav(self.active_nav_key)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_remote()
+
+    @property
+    def provider(self) -> CloudProvider:
+        return self.providers[self.active_provider_name]
 
     def _init_tree_style(self):
         style = ttk.Style(self)
         style.theme_use("clam")
         style.configure(
-            "Proton.Treeview",
+            "Cloud.Treeview",
             background=BG_ELEVATED,
             foreground="#e6edf3",
             fieldbackground=BG_ELEVATED,
@@ -114,7 +410,7 @@ class ProtonDriveClient(ctk.CTk):
             font=("Sans", 10),
         )
         style.configure(
-            "Proton.Treeview.Heading",
+            "Cloud.Treeview.Heading",
             background=BG_SURFACE,
             foreground="#cfd6de",
             bordercolor=BORDER_LINE,
@@ -125,12 +421,12 @@ class ProtonDriveClient(ctk.CTk):
             font=("Sans", 10, "bold"),
         )
         style.map(
-            "Proton.Treeview",
+            "Cloud.Treeview",
             background=[("selected", "#2e3646")],
             foreground=[("selected", "#ffffff")],
         )
         style.map(
-            "Proton.Treeview.Heading",
+            "Cloud.Treeview.Heading",
             background=[("active", "#232832")],
         )
 
@@ -139,11 +435,11 @@ class ProtonDriveClient(ctk.CTk):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
-        # Linke Seitenleiste (wie im Screenshot, ohne obere Transfer-Leiste)
         sidebar = ctk.CTkFrame(self, width=210, fg_color=BG_SIDEBAR, corner_radius=0)
         sidebar.grid(row=0, column=0, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
+        sidebar.grid_rowconfigure(2, weight=1)
 
         self.new_btn = ctk.CTkButton(
             sidebar,
@@ -157,50 +453,73 @@ class ProtonDriveClient(ctk.CTk):
         )
         self.new_btn.grid(row=0, column=0, padx=14, pady=(16, 14), sticky="ew")
 
-        for idx, (label, path) in enumerate(NAV_ITEMS, start=1):
-            btn = ctk.CTkButton(
-                sidebar,
-                text=label,
-                height=36,
-                corner_radius=8,
-                anchor="w",
-                fg_color="transparent",
-                hover_color="#1f232c",
-                text_color="#d0d7de",
-                font=ctk.CTkFont(size=12, weight="bold" if path == "/my-files" else "normal"),
-                command=lambda p=path: self.select_sidebar_path(p),
-            )
-            btn.grid(row=idx, column=0, padx=10, pady=2, sticky="ew")
-            self.nav_buttons[path] = btn
+        self.root_nav_btn = ctk.CTkButton(
+            sidebar,
+            text="Meine Dateien",
+            height=36,
+            corner_radius=8,
+            anchor="w",
+            fg_color=SELECTION_BG,
+            hover_color="#1f232c",
+            text_color="#ffffff",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            command=lambda: self.navigate_to(self.provider.root_path),
+        )
+        self.root_nav_btn.grid(row=1, column=0, padx=10, pady=2, sticky="ew")
 
-        # Rechter Hauptbereich
+        self.settings_btn = ctk.CTkButton(
+            sidebar,
+            text="Einstellungen",
+            height=36,
+            corner_radius=8,
+            anchor="w",
+            fg_color="transparent",
+            hover_color="#1f232c",
+            text_color="#c5cdd6",
+            font=ctk.CTkFont(size=12),
+            command=self.open_settings,
+        )
+        self.settings_btn.grid(row=3, column=0, padx=10, pady=(2, 16), sticky="ew")
+
         right_area = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
         right_area.grid(row=0, column=1, sticky="nsew")
         right_area.grid_columnconfigure(0, weight=1)
         right_area.grid_rowconfigure(1, weight=1)
 
-        # 1. Schmale Kopfzeile: Pfad + Download-Aktion
         top_bar = ctk.CTkFrame(right_area, fg_color=BG_SURFACE, corner_radius=10)
         top_bar.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
-        top_bar.grid_columnconfigure(2, weight=1)
+        top_bar.grid_columnconfigure(3, weight=1)
+
+        self.provider_menu = ctk.CTkOptionMenu(
+            top_bar,
+            values=list(self.providers.keys()),
+            width=145,
+            height=30,
+            fg_color=BG_ELEVATED,
+            button_color="#2a2f38",
+            button_hover_color="#343a46",
+            command=self.on_provider_change,
+        )
+        self.provider_menu.set(self.active_provider_name)
+        self.provider_menu.grid(row=0, column=0, padx=(10, 6), pady=8)
 
         self.up_btn = ctk.CTkButton(
             top_bar, text="↑", width=34, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.go_parent
         )
-        self.up_btn.grid(row=0, column=0, padx=(10, 6), pady=8)
+        self.up_btn.grid(row=0, column=1, padx=(0, 6), pady=8)
 
         self.refresh_btn = ctk.CTkButton(
             top_bar, text="↻", width=34, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.refresh_remote
         )
-        self.refresh_btn.grid(row=0, column=1, padx=(0, 8), pady=8)
+        self.refresh_btn.grid(row=0, column=2, padx=(0, 8), pady=8)
 
         self.path_entry = ctk.CTkEntry(
             top_bar, height=30, fg_color=BG_ELEVATED, border_color=BORDER_LINE,
             placeholder_text="/my-files"
         )
-        self.path_entry.grid(row=0, column=2, padx=(0, 8), pady=8, sticky="ew")
+        self.path_entry.grid(row=0, column=3, padx=(0, 8), pady=8, sticky="ew")
         self.path_entry.insert(0, self.current_path)
         self.path_entry.bind("<Return>", lambda _e: self.navigate_to(self.path_entry.get().strip()))
 
@@ -208,15 +527,14 @@ class ProtonDriveClient(ctk.CTk):
             top_bar, text="Herunterladen", width=114, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.start_download
         )
-        self.download_btn.grid(row=0, column=3, padx=(0, 6), pady=8)
+        self.download_btn.grid(row=0, column=4, padx=(0, 6), pady=8)
 
         self.dl_dir_btn = ctk.CTkButton(
             top_bar, text="Ordner", width=68, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.choose_download_dir
         )
-        self.dl_dir_btn.grid(row=0, column=4, padx=(0, 10), pady=8)
+        self.dl_dir_btn.grid(row=0, column=5, padx=(0, 10), pady=8)
 
-        # 2. Hauptbereich: Cloud-Tabelle & Vorschau
         workspace = ctk.CTkFrame(right_area, fg_color="transparent")
         workspace.grid(row=1, column=0, padx=16, pady=(0, 8), sticky="nsew")
         workspace.grid_columnconfigure(0, weight=3)
@@ -228,9 +546,10 @@ class ProtonDriveClient(ctk.CTk):
         list_card.grid_columnconfigure(0, weight=1)
         list_card.grid_rowconfigure(1, weight=1)
 
-        ctk.CTkLabel(
+        self.list_title_label = ctk.CTkLabel(
             list_card, text="Cloud-Inhalt", font=ctk.CTkFont(size=13, weight="bold")
-        ).grid(row=0, column=0, padx=14, pady=(12, 2), sticky="w")
+        )
+        self.list_title_label.grid(row=0, column=0, padx=14, pady=(12, 2), sticky="w")
 
         ctk.CTkLabel(
             list_card, text="Klick: Vorschau  ·  Doppelklick: Öffnen",
@@ -248,7 +567,7 @@ class ProtonDriveClient(ctk.CTk):
             columns=columns,
             show="headings",
             selectmode="browse",
-            style="Proton.Treeview",
+            style="Cloud.Treeview",
         )
         self.cloud_tree.heading("name", text="Name", anchor="w")
         self.cloud_tree.heading("changed", text="Geändert", anchor="w")
@@ -270,7 +589,6 @@ class ProtonDriveClient(ctk.CTk):
         self.cloud_tree.bind("<<TreeviewSelect>>", self.on_item_select)
         self.cloud_tree.bind("<Double-1>", self.on_item_double_click)
 
-        # Vorschau-Bereich
         preview_card = ctk.CTkFrame(workspace, fg_color=BG_SURFACE, corner_radius=10)
         preview_card.grid(row=0, column=1, padx=(8, 0), pady=0, sticky="nsew")
         preview_card.grid_columnconfigure(0, weight=1)
@@ -320,7 +638,6 @@ class ProtonDriveClient(ctk.CTk):
 
         self._show_preview_info("Wähle links eine Datei aus.")
 
-        # 3. Fußzeile + optionales Log
         footer = ctk.CTkFrame(right_area, fg_color=BG_SURFACE, corner_radius=10)
         footer.grid(row=2, column=0, padx=16, pady=(0, 16), sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
@@ -345,24 +662,26 @@ class ProtonDriveClient(ctk.CTk):
             footer, height=110, fg_color=BG_ELEVATED, font=("Monospace", 10), state="disabled"
         )
 
-    def _highlight_nav(self, active_path: str):
-        for path, btn in self.nav_buttons.items():
-            if path == active_path:
-                btn.configure(fg_color=SELECTION_BG, text_color="#ffffff")
-            else:
-                btn.configure(fg_color="transparent", text_color="#c5cdd6")
+    def open_settings(self):
+        if self.busy:
+            return
+        SettingsWindow(self)
 
-    def select_sidebar_path(self, path: str):
-        self.active_nav_key = path
-        self._highlight_nav(path)
-        self.navigate_to(path)
+    def on_provider_change(self, selected_name: str):
+        if selected_name not in self.providers or self.busy:
+            self.provider_menu.set(self.active_provider_name)
+            return
+        self.active_provider_name = selected_name
+        self.current_path = self.provider.root_path
+        self.log(f"Dienst gewechselt: {self.provider.label}")
+        self.refresh_remote()
 
     def open_new_upload_dialog(self):
         if self.busy:
             return
         choice = messagebox.askyesnocancel(
             "+ Neu · Upload",
-            f"Zielordner in der Cloud: {self.current_path}\n\n"
+            f"Dienst: {self.provider.label}\nZiel: {self.current_path}\n\n"
             "„Ja“ = Dateien hochladen\n"
             "„Nein“ = Ordner hochladen\n"
             "„Abbrechen“ = Schließen",
@@ -465,40 +784,14 @@ class ProtonDriveClient(ctk.CTk):
         self.busy = busy
         state = "disabled" if busy else "normal"
         for btn in (
-            self.new_btn, self.up_btn, self.refresh_btn,
-            self.download_btn, self.dl_dir_btn, self.preview_btn,
+            self.new_btn, self.root_nav_btn, self.settings_btn,
+            self.up_btn, self.refresh_btn, self.download_btn,
+            self.dl_dir_btn, self.preview_btn,
         ):
             btn.configure(state=state)
+        self.provider_menu.configure(state=state)
         if status_text:
             self.after(0, lambda: self.status_var.set(status_text))
-
-    def _run_cli(self, args: list[str]):
-        cmd = ["proton-drive"] + args
-        self.log(f"$ {' '.join(cmd)}")
-        return subprocess.run(cmd, capture_output=True, text=True)
-
-    def _parse_rows(self, raw_output: str) -> list[tuple[str, str, str]]:
-        rows: list[tuple[str, str, str]] = []
-        for raw_line in raw_output.splitlines():
-            line = ANSI_RE.sub("", raw_line).strip()
-            if not line or line.lower().startswith(("name", "type", "---", "===")):
-                continue
-
-            match = CLI_ROW_RE.search(line)
-            if match:
-                changed = format_changed_date(
-                    match.group("mon"),
-                    match.group("day"),
-                    match.group("year"),
-                    match.group("time"),
-                )
-                size_str = match.group("size").strip()
-                if size_str == "-":
-                    size_str = "—"
-                rows.append((match.group("name").strip(), changed, size_str))
-            else:
-                rows.append((line, "", ""))
-        return rows
 
     def _clear_tree(self):
         for iid in self.cloud_tree.get_children():
@@ -507,52 +800,46 @@ class ProtonDriveClient(ctk.CTk):
     def refresh_remote(self):
         if self.busy:
             return
-        target_path = self.current_path
-        self.set_busy(True, f"Lade {target_path}…")
+        active_prov = self.provider
+        target_path = active_prov.normalize_path(self.current_path)
+        self.current_path = target_path
+        self.set_busy(True, f"{active_prov.label}: Lade {target_path}…")
 
         def _worker():
-            res = self._run_cli(["filesystem", "list", target_path])
-            if res.returncode != 0:
-                err_msg = res.stderr.strip() or res.stdout.strip() or "Unbekannter Fehler"
+            entries, cmd_str, err_msg = active_prov.list_entries(target_path)
+            self.log(f"$ {cmd_str}")
+            if err_msg:
                 self.log(f"FEHLER: {err_msg}")
                 self.after(0, self._clear_tree)
-                self.after(0, lambda: self._show_preview_info(f"Pfad nicht verfügbar:\n{err_msg}"))
-                self.set_busy(False, "Fehler beim Laden")
+                self.after(0, lambda: self._show_preview_info(f"Konnte Inhalt nicht laden:\n{err_msg}"))
+                self.set_busy(False, f"{active_prov.label} · Fehler")
                 return
 
-            rows = self._parse_rows(res.stdout)
-
             def _update_tree():
+                self.list_title_label.configure(text=f"Cloud-Inhalt · {active_prov.label}")
                 self.path_entry.delete(0, "end")
                 self.path_entry.insert(0, target_path)
                 self._clear_tree()
                 self._show_preview_info("Wähle links eine Datei aus.")
-                if not rows:
+                if not entries:
                     self.cloud_tree.insert("", "end", values=("(Leer)", "", ""), tags=("even",))
-                    if res.stdout.strip():
-                        self.log(res.stdout.strip())
                 else:
-                    for idx, row in enumerate(rows):
+                    for idx, e in enumerate(entries):
                         tag = "even" if idx % 2 == 0 else "odd"
-                        self.cloud_tree.insert("", "end", values=row, tags=(tag,))
+                        self.cloud_tree.insert("", "end", values=(e.name, e.changed, e.size), tags=(tag,))
 
             self.after(0, _update_tree)
-            self.set_busy(False, f"{target_path} · {len(rows)} Einträge")
+            self.set_busy(False, f"{active_prov.label}: {target_path} · {len(entries)} Einträge")
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def navigate_to(self, new_path: str):
-        new_path = new_path.strip() or "/my-files"
-        if not new_path.startswith("/"):
-            new_path = "/" + new_path
-        self.current_path = new_path.rstrip("/") or "/"
+        self.current_path = self.provider.normalize_path(new_path)
         self.refresh_remote()
 
     def go_parent(self):
-        if self.current_path in ("/", "/my-files"):
-            return
-        parent = os.path.dirname(self.current_path)
-        self.navigate_to(parent if parent else "/my-files")
+        self.current_path = self.provider.parent_path(self.current_path)
+        self.refresh_remote()
 
     def _get_selected_cloud_item(self) -> str | None:
         sel = self.cloud_tree.selection()
@@ -592,12 +879,14 @@ class ProtonDriveClient(ctk.CTk):
             messagebox.showwarning("Hinweis", "Bitte zuerst eine Datei auswählen.")
             return
 
+        active_prov = self.provider
         remote_item_path = f"{self.current_path.rstrip('/')}/{item}"
         item_temp_dir = tempfile.mkdtemp(prefix="item_", dir=self.preview_temp_dir)
         self.set_busy(True, f"Lade Vorschau für {item}…")
 
         def _worker():
-            res = self._run_cli(["filesystem", "download", remote_item_path, item_temp_dir])
+            res = active_prov.download(remote_item_path, item_temp_dir)
+            self.log(f"$ {' '.join(res.args)}")
             if res.returncode != 0:
                 err_msg = res.stderr.strip() or res.stdout.strip() or "Vorschau fehlgeschlagen"
                 self.log(f"FEHLER: {err_msg}")
@@ -679,21 +968,18 @@ class ProtonDriveClient(ctk.CTk):
         if self.busy or not paths_to_upload:
             return
 
+        active_prov = self.provider
         remote_parent = self.current_path
-        file_conflict = self.file_conflict_var.get()
-        folder_conflict = self.folder_conflict_var.get()
-        skip_thumbs = self.skip_thumbs_var.get()
+        options = {
+            "file_conflict": self.file_conflict_var.get(),
+            "folder_conflict": self.folder_conflict_var.get(),
+            "skip_thumbnails": self.skip_thumbs_var.get(),
+        }
 
-        self.set_busy(True, f"Lade hoch nach {remote_parent}…")
+        self.set_busy(True, f"{active_prov.label}: Lade hoch nach {remote_parent}…")
 
         def _worker():
-            args = ["filesystem", "upload", "-f", file_conflict, "-d", folder_conflict]
-            if skip_thumbs:
-                args.append("-t")
-            args.extend(paths_to_upload)
-            args.append(remote_parent)
-
-            res = self._run_cli(args)
+            res = active_prov.upload(paths_to_upload, remote_parent, options)
             if res.stdout.strip():
                 self.log(res.stdout.strip())
             if res.returncode != 0:
@@ -712,6 +998,8 @@ class ProtonDriveClient(ctk.CTk):
         chosen = filedialog.askdirectory(initialdir=self.download_dir, title="Download-Ordner wählen")
         if chosen:
             self.download_dir = chosen
+            self.cfg["download_dir"] = chosen
+            save_config(self.cfg)
             self.log(f"Download-Ziel: {self.download_dir}")
             self.status_var.set(f"Download-Ziel: {self.download_dir}")
 
@@ -723,14 +1011,15 @@ class ProtonDriveClient(ctk.CTk):
             messagebox.showwarning("Hinweis", "Bitte zuerst ein Element aus der Cloud auswählen.")
             return
 
+        active_prov = self.provider
         target_local = self.download_dir
         os.makedirs(target_local, exist_ok=True)
         remote_item_path = f"{self.current_path.rstrip('/')}/{item}"
 
-        self.set_busy(True, f"Lade {item} herunter…")
+        self.set_busy(True, f"{active_prov.label}: Lade {item} herunter…")
 
         def _worker():
-            res = self._run_cli(["filesystem", "download", remote_item_path, target_local])
+            res = active_prov.download(remote_item_path, target_local)
             if res.stdout.strip():
                 self.log(res.stdout.strip())
             if res.returncode != 0:
@@ -753,5 +1042,5 @@ class ProtonDriveClient(ctk.CTk):
 
 
 if __name__ == "__main__":
-    app = ProtonDriveClient()
+    app = CloudClientApp()
     app.mainloop()

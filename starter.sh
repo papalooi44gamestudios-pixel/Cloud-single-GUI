@@ -1,28 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Absolutes Projektverzeichnis ermitteln, egal von wo das Skript gestartet wird
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
+VENV_DIR="${SCRIPT_DIR}/.venv"
+VENV_PYTHON="${VENV_DIR}/bin/python3"
+BIN_DIR="${SCRIPT_DIR}/bin"
+INSTALL_SCRIPT="${SCRIPT_DIR}/install.sh"
+MAIN_SCRIPT="${SCRIPT_DIR}/main.py"
 
-VENV_PYTHON="$SCRIPT_DIR/.venv/bin/python"
-MAIN_SCRIPT="$SCRIPT_DIR/main.py"
+export PATH="${BIN_DIR}:/usr/local/bin:${PATH}"
 
-if [ ! -x "$VENV_PYTHON" ]; then
-  echo "FEHLER: Virtuelle Umgebung nicht gefunden unter: $SCRIPT_DIR/.venv" >&2
-  echo "Bitte zuerst mit 'python3 -m venv .venv' anlegen und Abhängigkeiten installieren." >&2
-  exit 1
+check_ready() {
+    [ -x "${VENV_PYTHON}" ] || return 1
+    "${VENV_PYTHON}" -c "import tkinter, customtkinter, PIL, googleapiclient.discovery, google_auth_oauthlib.flow" >/dev/null 2>&1 || return 1
+    command -v proton-drive >/dev/null 2>&1 || return 1
+    return 0
+}
+
+if ! check_ready; then
+    echo "[starter.sh] Abhängigkeiten fehlen oder sind unvollständig – starte install.sh..."
+    if [ ! -f "${INSTALL_SCRIPT}" ]; then
+        echo "[starter.sh] Fehler: ${INSTALL_SCRIPT} nicht gefunden." >&2
+        exit 1
+    fi
+    chmod +x "${INSTALL_SCRIPT}"
+    "${INSTALL_SCRIPT}"
 fi
 
-if [ ! -f "$MAIN_SCRIPT" ]; then
-  echo "FEHLER: Startdatei nicht gefunden unter: $MAIN_SCRIPT" >&2
-  exit 1
-fi
-
-# Optional: .venv aktivieren, falls Kindprozesse VIRTUAL_ENV erwarten
-if [ -f "$SCRIPT_DIR/.venv/bin/activate" ]; then
-  # shellcheck disable=SC1091
-  source "$SCRIPT_DIR/.venv/bin/activate"
-fi
-
-exec "$VENV_PYTHON" "$MAIN_SCRIPT" "$@"
+exec "${VENV_PYTHON}" "${MAIN_SCRIPT}" "$@" 2> >(grep -v "does not contain a key named 'antialiasing'" >&2)
