@@ -26,12 +26,14 @@ IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tif", ".
 MAX_TEXT_BYTES = 256 * 1024
 
 BG_APP = "#121417"
+BG_SIDEBAR = "#15181e"
 BG_SURFACE = "#181b20"
 BG_ELEVATED = "#1a1d23"
 ROW_ALT = "#1e2229"
 BORDER_LINE = "#262b34"
-ACCENT = "#2b4c7e"
-ACCENT_HOVER = "#355d99"
+ACCENT = "#6d4aff"
+ACCENT_HOVER = "#7c5cff"
+SELECTION_BG = "#252934"
 TEXT_MUTED = "#8b949e"
 
 MONTHS_DE = {
@@ -39,6 +41,14 @@ MONTHS_DE = {
     "may": "Mai", "jun": "Juni", "jul": "Juli", "aug": "Aug.",
     "sep": "Sept.", "oct": "Okt.", "nov": "Nov.", "dec": "Dez.",
 }
+
+NAV_ITEMS = [
+    ("Meine Dateien", "/my-files"),
+    ("Computer", "/computers"),
+    ("Fotos", "/photos"),
+    ("Geteilt", "/shared-with-me"),
+    ("Papierkorb", "/trash"),
+]
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 CLI_ROW_RE = re.compile(
@@ -60,24 +70,31 @@ class ProtonDriveClient(ctk.CTk):
         super().__init__()
 
         self.title("Proton Drive")
-        self.geometry("1160x680")
-        self.minsize(920, 540)
+        self.geometry("1220x700")
+        self.minsize(980, 560)
         self.configure(fg_color=BG_APP)
 
         self.current_path = "/my-files"
+        self.active_nav_key = "/my-files"
         self.download_dir = os.path.expanduser("~/Downloads")
-        self.selected_upload_paths: list[str] = []
         self.busy = False
         self.log_visible = False
+
+        self.file_conflict_var = ctk.StringVar(value="create-new-revision")
+        self.folder_conflict_var = ctk.StringVar(value="merge")
+        self.skip_thumbs_var = ctk.BooleanVar(value=False)
 
         self.preview_temp_dir = tempfile.mkdtemp(prefix="proton_preview_")
         self.current_preview_file: str | None = None
         self.source_pil_image = None
         self.current_ctk_image = None
-        self.preview_mode: str = "info"  # "info", "text", "image"
+        self.preview_mode: str = "info"
+
+        self.nav_buttons: dict[str, ctk.CTkButton] = {}
 
         self._init_tree_style()
         self._build_ui()
+        self._highlight_nav(self.active_nav_key)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_remote()
 
@@ -109,7 +126,7 @@ class ProtonDriveClient(ctk.CTk):
         )
         style.map(
             "Proton.Treeview",
-            background=[("selected", ACCENT)],
+            background=[("selected", "#2e3646")],
             foreground=[("selected", "#ffffff")],
         )
         style.map(
@@ -118,120 +135,90 @@ class ProtonDriveClient(ctk.CTk):
         )
 
     def _build_ui(self):
-        self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(2, weight=1)
+        self.grid_columnconfigure(0, weight=0)
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
 
-        # 1. Kopfzeile: Pfad-Navigation
-        nav_bar = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=10)
-        nav_bar.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
-        nav_bar.grid_columnconfigure(2, weight=1)
+        # Linke Seitenleiste (wie im Screenshot, ohne obere Transfer-Leiste)
+        sidebar = ctk.CTkFrame(self, width=210, fg_color=BG_SIDEBAR, corner_radius=0)
+        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid_propagate(False)
+        sidebar.grid_columnconfigure(0, weight=1)
+
+        self.new_btn = ctk.CTkButton(
+            sidebar,
+            text="+ Neu",
+            height=38,
+            corner_radius=10,
+            fg_color=ACCENT,
+            hover_color=ACCENT_HOVER,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            command=self.open_new_upload_dialog,
+        )
+        self.new_btn.grid(row=0, column=0, padx=14, pady=(16, 14), sticky="ew")
+
+        for idx, (label, path) in enumerate(NAV_ITEMS, start=1):
+            btn = ctk.CTkButton(
+                sidebar,
+                text=label,
+                height=36,
+                corner_radius=8,
+                anchor="w",
+                fg_color="transparent",
+                hover_color="#1f232c",
+                text_color="#d0d7de",
+                font=ctk.CTkFont(size=12, weight="bold" if path == "/my-files" else "normal"),
+                command=lambda p=path: self.select_sidebar_path(p),
+            )
+            btn.grid(row=idx, column=0, padx=10, pady=2, sticky="ew")
+            self.nav_buttons[path] = btn
+
+        # Rechter Hauptbereich
+        right_area = ctk.CTkFrame(self, fg_color="transparent", corner_radius=0)
+        right_area.grid(row=0, column=1, sticky="nsew")
+        right_area.grid_columnconfigure(0, weight=1)
+        right_area.grid_rowconfigure(1, weight=1)
+
+        # 1. Schmale Kopfzeile: Pfad + Download-Aktion
+        top_bar = ctk.CTkFrame(right_area, fg_color=BG_SURFACE, corner_radius=10)
+        top_bar.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
+        top_bar.grid_columnconfigure(2, weight=1)
 
         self.up_btn = ctk.CTkButton(
-            nav_bar, text="↑", width=38, height=32,
+            top_bar, text="↑", width=34, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.go_parent
         )
-        self.up_btn.grid(row=0, column=0, padx=(10, 6), pady=10)
+        self.up_btn.grid(row=0, column=0, padx=(10, 6), pady=8)
 
         self.refresh_btn = ctk.CTkButton(
-            nav_bar, text="↻", width=38, height=32,
+            top_bar, text="↻", width=34, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.refresh_remote
         )
-        self.refresh_btn.grid(row=0, column=1, padx=(0, 8), pady=10)
+        self.refresh_btn.grid(row=0, column=1, padx=(0, 8), pady=8)
 
         self.path_entry = ctk.CTkEntry(
-            nav_bar, height=32, fg_color=BG_ELEVATED, border_color=BORDER_LINE,
+            top_bar, height=30, fg_color=BG_ELEVATED, border_color=BORDER_LINE,
             placeholder_text="/my-files"
         )
-        self.path_entry.grid(row=0, column=2, padx=(0, 8), pady=10, sticky="ew")
+        self.path_entry.grid(row=0, column=2, padx=(0, 8), pady=8, sticky="ew")
         self.path_entry.insert(0, self.current_path)
         self.path_entry.bind("<Return>", lambda _e: self.navigate_to(self.path_entry.get().strip()))
 
-        self.go_btn = ctk.CTkButton(
-            nav_bar, text="Wechseln", width=90, height=32,
-            fg_color=BG_ELEVATED, hover_color="#2a2f38",
-            command=lambda: self.navigate_to(self.path_entry.get().strip())
-        )
-        self.go_btn.grid(row=0, column=3, padx=(0, 10), pady=10)
-
-        # 2. Kompakte Transfer-Leiste (Upload & Download)
-        transfer_bar = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=10)
-        transfer_bar.grid(row=1, column=0, padx=16, pady=(0, 8), sticky="ew")
-        transfer_bar.grid_columnconfigure(1, weight=1)
-
-        ctk.CTkLabel(transfer_bar, text="Upload", text_color=TEXT_MUTED, width=68, anchor="w").grid(
-            row=0, column=0, padx=(12, 6), pady=(10, 4), sticky="w"
-        )
-
-        self.upload_display = ctk.CTkEntry(
-            transfer_bar, height=30, fg_color=BG_ELEVATED, border_color=BORDER_LINE,
-            placeholder_text="Dateien oder Ordner für aktuellen Cloud-Pfad wählen…",
-            state="readonly"
-        )
-        self.upload_display.grid(row=0, column=1, padx=(0, 6), pady=(10, 4), sticky="ew")
-
-        ctk.CTkButton(
-            transfer_bar, text="Dateien", width=78, height=30,
-            fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.choose_upload_files
-        ).grid(row=0, column=2, padx=(0, 6), pady=(10, 4))
-
-        ctk.CTkButton(
-            transfer_bar, text="Ordner", width=78, height=30,
-            fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.choose_upload_folder
-        ).grid(row=0, column=3, padx=(0, 6), pady=(10, 4))
-
-        self.upload_btn = ctk.CTkButton(
-            transfer_bar, text="Hochladen", width=100, height=30,
-            fg_color=ACCENT, hover_color=ACCENT_HOVER, command=self.start_upload
-        )
-        self.upload_btn.grid(row=0, column=4, padx=(0, 12), pady=(10, 4))
-
-        sub_row = ctk.CTkFrame(transfer_bar, fg_color="transparent")
-        sub_row.grid(row=1, column=0, columnspan=5, padx=12, pady=(2, 10), sticky="ew")
-        sub_row.grid_columnconfigure(6, weight=1)
-
-        ctk.CTkLabel(sub_row, text="Datei:", text_color=TEXT_MUTED).grid(row=0, column=0, padx=(0, 4))
-        self.file_conflict_var = ctk.StringVar(value="create-new-revision")
-        ctk.CTkOptionMenu(
-            sub_row, values=["create-new-revision", "replace", "rename", "skip"],
-            variable=self.file_conflict_var, width=155, height=28,
-            fg_color=BG_ELEVATED, button_color="#2a2f38", button_hover_color="#343a46"
-        ).grid(row=0, column=1, padx=(0, 10))
-
-        ctk.CTkLabel(sub_row, text="Ordner:", text_color=TEXT_MUTED).grid(row=0, column=2, padx=(0, 4))
-        self.folder_conflict_var = ctk.StringVar(value="merge")
-        ctk.CTkOptionMenu(
-            sub_row, values=["merge", "replace", "rename", "skip"],
-            variable=self.folder_conflict_var, width=105, height=28,
-            fg_color=BG_ELEVATED, button_color="#2a2f38", button_hover_color="#343a46"
-        ).grid(row=0, column=3, padx=(0, 10))
-
-        self.skip_thumbs_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(
-            sub_row, text="Ohne Thumbnails", variable=self.skip_thumbs_var,
-            checkbox_width=18, checkbox_height=18, border_width=2
-        ).grid(row=0, column=4, padx=(0, 16))
-
-        ctk.CTkLabel(sub_row, text="Download nach:", text_color=TEXT_MUTED).grid(row=0, column=5, padx=(0, 6))
-        self.dl_dir_entry = ctk.CTkEntry(
-            sub_row, height=28, fg_color=BG_ELEVATED, border_color=BORDER_LINE
-        )
-        self.dl_dir_entry.grid(row=0, column=6, padx=(0, 6), sticky="ew")
-        self.dl_dir_entry.insert(0, self.download_dir)
-
-        ctk.CTkButton(
-            sub_row, text="Ziel", width=56, height=28,
-            fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.choose_download_dir
-        ).grid(row=0, column=7, padx=(0, 6))
-
         self.download_btn = ctk.CTkButton(
-            sub_row, text="Herunterladen", width=112, height=28,
+            top_bar, text="Herunterladen", width=114, height=30,
             fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.start_download
         )
-        self.download_btn.grid(row=0, column=8)
+        self.download_btn.grid(row=0, column=3, padx=(0, 6), pady=8)
 
-        # 3. Hauptbereich: Cloud-Tabelle & Vorschau
-        workspace = ctk.CTkFrame(self, fg_color="transparent")
-        workspace.grid(row=2, column=0, padx=16, pady=(0, 8), sticky="nsew")
+        self.dl_dir_btn = ctk.CTkButton(
+            top_bar, text="Ordner", width=68, height=30,
+            fg_color=BG_ELEVATED, hover_color="#2a2f38", command=self.choose_download_dir
+        )
+        self.dl_dir_btn.grid(row=0, column=4, padx=(0, 10), pady=8)
+
+        # 2. Hauptbereich: Cloud-Tabelle & Vorschau
+        workspace = ctk.CTkFrame(right_area, fg_color="transparent")
+        workspace.grid(row=1, column=0, padx=16, pady=(0, 8), sticky="nsew")
         workspace.grid_columnconfigure(0, weight=3)
         workspace.grid_columnconfigure(1, weight=2)
         workspace.grid_rowconfigure(0, weight=1)
@@ -333,9 +320,9 @@ class ProtonDriveClient(ctk.CTk):
 
         self._show_preview_info("Wähle links eine Datei aus.")
 
-        # 4. Fußzeile + optionales Log
-        footer = ctk.CTkFrame(self, fg_color=BG_SURFACE, corner_radius=10)
-        footer.grid(row=3, column=0, padx=16, pady=(0, 16), sticky="ew")
+        # 3. Fußzeile + optionales Log
+        footer = ctk.CTkFrame(right_area, fg_color=BG_SURFACE, corner_radius=10)
+        footer.grid(row=2, column=0, padx=16, pady=(0, 16), sticky="ew")
         footer.grid_columnconfigure(0, weight=1)
 
         bar = ctk.CTkFrame(footer, fg_color="transparent")
@@ -357,6 +344,39 @@ class ProtonDriveClient(ctk.CTk):
         self.log_box = ctk.CTkTextbox(
             footer, height=110, fg_color=BG_ELEVATED, font=("Monospace", 10), state="disabled"
         )
+
+    def _highlight_nav(self, active_path: str):
+        for path, btn in self.nav_buttons.items():
+            if path == active_path:
+                btn.configure(fg_color=SELECTION_BG, text_color="#ffffff")
+            else:
+                btn.configure(fg_color="transparent", text_color="#c5cdd6")
+
+    def select_sidebar_path(self, path: str):
+        self.active_nav_key = path
+        self._highlight_nav(path)
+        self.navigate_to(path)
+
+    def open_new_upload_dialog(self):
+        if self.busy:
+            return
+        choice = messagebox.askyesnocancel(
+            "+ Neu · Upload",
+            f"Zielordner in der Cloud: {self.current_path}\n\n"
+            "„Ja“ = Dateien hochladen\n"
+            "„Nein“ = Ordner hochladen\n"
+            "„Abbrechen“ = Schließen",
+        )
+        if choice is None:
+            return
+        if choice:
+            paths = filedialog.askopenfilenames(title="Dateien hochladen")
+            if paths:
+                self.start_upload(list(paths))
+        else:
+            folder = filedialog.askdirectory(title="Ordner hochladen")
+            if folder:
+                self.start_upload([folder])
 
     def toggle_log(self):
         self.log_visible = not self.log_visible
@@ -409,7 +429,6 @@ class ProtonDriveClient(ctk.CTk):
             dark_image=self.source_pil_image,
             size=(target_w, target_h),
         )
-        
         self.preview_image_label.configure(image=self.current_ctk_image, text="", compound="none")
 
     def _on_preview_resize(self, _event):
@@ -445,7 +464,10 @@ class ProtonDriveClient(ctk.CTk):
     def set_busy(self, busy: bool, status_text: str = ""):
         self.busy = busy
         state = "disabled" if busy else "normal"
-        for btn in (self.up_btn, self.refresh_btn, self.go_btn, self.upload_btn, self.download_btn, self.preview_btn):
+        for btn in (
+            self.new_btn, self.up_btn, self.refresh_btn,
+            self.download_btn, self.dl_dir_btn, self.preview_btn,
+        ):
             btn.configure(state=state)
         if status_text:
             self.after(0, lambda: self.status_var.set(status_text))
@@ -494,7 +516,7 @@ class ProtonDriveClient(ctk.CTk):
                 err_msg = res.stderr.strip() or res.stdout.strip() or "Unbekannter Fehler"
                 self.log(f"FEHLER: {err_msg}")
                 self.after(0, self._clear_tree)
-                self.after(0, lambda: self._show_preview_info("Inhalt konnte nicht geladen werden."))
+                self.after(0, lambda: self._show_preview_info(f"Pfad nicht verfügbar:\n{err_msg}"))
                 self.set_busy(False, "Fehler beim Laden")
                 return
 
@@ -653,35 +675,10 @@ class ProtonDriveClient(ctk.CTk):
             return
         self.navigate_to(f"{self.current_path.rstrip('/')}/{item}")
 
-    def choose_upload_files(self):
-        paths = filedialog.askopenfilenames(title="Dateien auswählen")
-        if paths:
-            self.selected_upload_paths = list(paths)
-            self._refresh_upload_display()
-
-    def choose_upload_folder(self):
-        folder = filedialog.askdirectory(title="Ordner auswählen")
-        if folder:
-            self.selected_upload_paths = [folder]
-            self._refresh_upload_display()
-
-    def _refresh_upload_display(self):
-        self.upload_display.configure(state="normal")
-        self.upload_display.delete(0, "end")
-        if len(self.selected_upload_paths) == 1:
-            self.upload_display.insert(0, self.selected_upload_paths[0])
-        elif len(self.selected_upload_paths) > 1:
-            self.upload_display.insert(0, f"{len(self.selected_upload_paths)} Elemente ausgewählt")
-        self.upload_display.configure(state="readonly")
-
-    def start_upload(self):
-        if self.busy:
-            return
-        if not self.selected_upload_paths:
-            messagebox.showwarning("Hinweis", "Bitte zuerst Dateien oder einen Ordner wählen.")
+    def start_upload(self, paths_to_upload: list[str]):
+        if self.busy or not paths_to_upload:
             return
 
-        paths_to_upload = list(self.selected_upload_paths)
         remote_parent = self.current_path
         file_conflict = self.file_conflict_var.get()
         folder_conflict = self.folder_conflict_var.get()
@@ -715,8 +712,8 @@ class ProtonDriveClient(ctk.CTk):
         chosen = filedialog.askdirectory(initialdir=self.download_dir, title="Download-Ordner wählen")
         if chosen:
             self.download_dir = chosen
-            self.dl_dir_entry.delete(0, "end")
-            self.dl_dir_entry.insert(0, chosen)
+            self.log(f"Download-Ziel: {self.download_dir}")
+            self.status_var.set(f"Download-Ziel: {self.download_dir}")
 
     def start_download(self):
         if self.busy:
@@ -726,7 +723,7 @@ class ProtonDriveClient(ctk.CTk):
             messagebox.showwarning("Hinweis", "Bitte zuerst ein Element aus der Cloud auswählen.")
             return
 
-        target_local = self.dl_dir_entry.get().strip() or self.download_dir
+        target_local = self.download_dir
         os.makedirs(target_local, exist_ok=True)
         remote_item_path = f"{self.current_path.rstrip('/')}/{item}"
 
