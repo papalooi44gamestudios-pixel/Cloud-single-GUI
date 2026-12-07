@@ -6,6 +6,7 @@ Cloud-Single-GUI provides a dark, split-pane interface for browsing cloud storag
 
 ![Python](https://img.shields.io/badge/Python-3776AB?logo=python&logoColor=white)
 ![Platform](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
+![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 
 ## Features
 
@@ -152,4 +153,6 @@ The application stores Google OAuth data and provider credentials in the local u
 
 ## License
 
-No license is currently included in this repository.
+This project is licensed under the **GNU General Public License v3.0**. You can redistribute and modify it under the terms of the GPLv3.
+
+See [LICENSE](LICENSE) for the full license text.
