@@ -9,7 +9,7 @@ import webbrowser
 from tkinter import filedialog, messagebox, ttk
 import customtkinter as ctk
 
-from config import load_config, save_config
+from config import ensure_runtime_setup, get_bundled_dir, save_config
 from providers import CloudProvider, GoogleDriveApiProvider, ProtonDriveProvider
 
 try:
@@ -67,7 +67,6 @@ class SettingsWindow(ctk.CTkToplevel):
         card.grid(row=1, column=0, padx=18, pady=(0, 12), sticky="nsew")
         card.grid_columnconfigure(1, weight=1)
 
-        # Zeile 0: Proton Drive
         ctk.CTkLabel(card, text="Proton Drive:", font=ctk.CTkFont(weight="bold")).grid(
             row=0, column=0, padx=(14, 8), pady=(16, 8), sticky="w"
         )
@@ -86,7 +85,6 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.setup_proton_btn.grid(row=0, column=2, padx=(8, 14), pady=(16, 8))
 
-        # Zeile 1: Google Drive credentials.json + Seite öffnen
         ctk.CTkLabel(card, text="Google credentials.json:", font=ctk.CTkFont(weight="bold")).grid(
             row=1, column=0, padx=(14, 8), pady=8, sticky="w"
         )
@@ -119,7 +117,6 @@ class SettingsWindow(ctk.CTkToplevel):
             command=self.open_credentials_page,
         ).pack(side="left")
 
-        # Zeile 2: Google Drive API Status + Verbinden-Button
         ctk.CTkLabel(card, text="Google Drive API:", font=ctk.CTkFont(weight="bold")).grid(
             row=2, column=0, padx=(14, 8), pady=8, sticky="w"
         )
@@ -138,7 +135,6 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.connect_gdrive_btn.grid(row=2, column=2, padx=(8, 14), pady=8)
 
-        # Zeile 3: Verbindungen prüfen
         btn_row = ctk.CTkFrame(card, fg_color="transparent")
         btn_row.grid(row=3, column=0, columnspan=3, padx=14, pady=(10, 6), sticky="ew")
 
@@ -152,7 +148,6 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.check_btn.pack(side="left")
 
-        # Zeile 4: Erklärung
         self.guide_box = ctk.CTkTextbox(
             card,
             height=155,
@@ -171,7 +166,6 @@ class SettingsWindow(ctk.CTkToplevel):
         )
         self.guide_box.configure(state="disabled")
 
-        # Unten: Speichern & Schließen
         bottom = ctk.CTkFrame(self, fg_color="transparent")
         bottom.grid(row=2, column=0, padx=18, pady=(0, 16), sticky="ew")
 
@@ -310,8 +304,8 @@ class SettingsWindow(ctk.CTkToplevel):
         threading.Thread(target=_worker, daemon=True).start()
 
     def launch_proton_setup(self):
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        setup_script = os.path.join(script_dir, "setup_cloud.sh")
+        bundled_dir = get_bundled_dir()
+        setup_script = os.path.join(bundled_dir, "setup_cloud.sh")
         if os.path.isfile(setup_script):
             os.chmod(setup_script, 0o755)
             inner_cmd = f"{shlex.quote(setup_script)} proton"
@@ -355,7 +349,7 @@ class CloudClientApp(ctk.CTk):
     def __init__(self):
         super().__init__()
 
-        self.cfg = load_config()
+        self.cfg, setup_msgs = ensure_runtime_setup(download_proton_if_missing=True)
         self.title("Cloud Client")
         self.geometry("1220x700")
         self.minsize(980, 560)
@@ -387,6 +381,8 @@ class CloudClientApp(ctk.CTk):
 
         self._init_tree_style()
         self._build_ui()
+        for msg in setup_msgs:
+            self.log(msg)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.refresh_remote()
 

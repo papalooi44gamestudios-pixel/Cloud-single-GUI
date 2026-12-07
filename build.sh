@@ -8,14 +8,22 @@ VENV_PIP="${VENV_DIR}/bin/pip"
 APP_NAME="cloud-client"
 
 if [ ! -x "${VENV_PY}" ]; then
-    echo "[build_binary.sh] Fehler: ${VENV_PY} nicht gefunden. Zuerst ./install.sh ausführen." >&2
+    echo "[build.sh] Fehler: ${VENV_PY} nicht gefunden. Zuerst ./install.sh ausführen." >&2
     exit 1
 fi
 
-echo "[build_binary.sh] Installiere/prüfe PyInstaller..."
+echo "[build.sh] Installiere/prüfe PyInstaller..."
 "${VENV_PIP}" install --upgrade pyinstaller >/dev/null
 
-echo "[build_binary.sh] Baue Binary '${APP_NAME}'..."
+ADD_DATA_ARGS=()
+if [ -f "${SCRIPT_DIR}/install.sh" ]; then
+    ADD_DATA_ARGS+=(--add-data "${SCRIPT_DIR}/install.sh:.")
+fi
+if [ -f "${SCRIPT_DIR}/setup_cloud.sh" ]; then
+    ADD_DATA_ARGS+=(--add-data "${SCRIPT_DIR}/setup_cloud.sh:.")
+fi
+
+echo "[build.sh] Baue Binary '${APP_NAME}' inklusive Setup-Skripte..."
 "${VENV_PY}" -m PyInstaller \
     --noconfirm \
     --clean \
@@ -26,6 +34,7 @@ echo "[build_binary.sh] Baue Binary '${APP_NAME}'..."
     --collect-all googleapiclient \
     --collect-all google_auth_oauthlib \
     --hidden-import PIL._tkinter_finder \
+    "${ADD_DATA_ARGS[@]}" \
     "${SCRIPT_DIR}/main.py"
 
-echo "[build_binary.sh] Fertig! Binary liegt unter: ${SCRIPT_DIR}/dist/${APP_NAME}"
+echo "[build.sh] Fertig! Binary liegt unter: ${SCRIPT_DIR}/dist/${APP_NAME}"
